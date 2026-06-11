@@ -19,6 +19,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
+#include <time.h>
 
 #include "libretro.h"
 #include "font.h"
@@ -510,6 +511,7 @@ static const char* get_console_folder(const char *path) {
 #define SETTINGS_ENTRY_NAME    ">> Settings"
 #define RECENTS_ENTRY_NAME     ">> Recents"
 #define FAVOURITES_ENTRY_NAME  ">> Favourites"
+#define RANDOM_ENTRY_NAME      ">> Random"
 
 #define BANNER_DIR SDCARD_BASE "/frogui"
 
@@ -624,15 +626,20 @@ static void scan_directory(const char *path) {
     if (strcmp(path, ROMS_PATH) == 0) {
         int has_recents = recent_games_get_count() > 0 ? 1 : 0;
         int has_favs    = favorites_get_count()    > 0 ? 1 : 0;
-        int extras = 1 + has_recents + has_favs;
+        int extras = 2 + has_recents + has_favs;
         while (entry_count + extras > entry_capacity) {
             entry_capacity = entry_capacity ? entry_capacity*2 : INITIAL_ENTRIES_CAPACITY;
             entries = realloc(entries, entry_capacity * sizeof(DirEntry));
             if (!entries) goto done;
         }
-        /* Prepend Settings, then Favourites, then Recents (Recents ends up at index 0) */
+        /* Prepend Settings, Random, then Favourites, then Recents (Recents ends up at index 0) */
         memmove(&entries[1], &entries[0], entry_count * sizeof(DirEntry));
         strncpy(entries[0].name, SETTINGS_ENTRY_NAME, 255);
+        entries[0].name[255] = '\0';
+        entries[0].is_dir = 0;
+        entry_count++;
+        memmove(&entries[1], &entries[0], entry_count * sizeof(DirEntry));
+        strncpy(entries[0].name, RANDOM_ENTRY_NAME, 255);
         entries[0].name[255] = '\0';
         entries[0].is_dir = 0;
         entry_count++;
@@ -806,6 +813,81 @@ static void search_launch(int idx) {
     }
 }
 
+/* --------------------------- Random game (root) --------------------------- */
+
+static char random_pick_path[MAX_PATH_LEN];
+static int  random_seen_count;
+
+static int random_is_game_file(const char *name) {
+    size_t nlen = strlen(name);
+    int is_p8png = nlen >= 7 && strcasecmp(name + nlen - 7, ".p8.png") == 0;
+    const char *ext = strrchr(name, '.');
+    if (ext && !is_p8png &&
+        (strcasecmp(ext,".csv")==0 || strcasecmp(ext,".txt")==0 ||
+         strcasecmp(ext,".xml")==0 || strcasecmp(ext,".jpg")==0 ||
+         strcasecmp(ext,".png")==0)) return 0;
+    return 1;
+}
+
+static int random_is_launchable(const char *path, const char *parent_dir) {
+    if (core_override_lookup(path, parent_dir)) return 1;
+    if (get_core_for_folder(get_console_folder(path))) return 1;
+    if (get_core_for_extension(path)) return 1;
+    return 0;
+}
+
+/* Reservoir sampling: one pass, constant memory, uniform over all games. */
+static void random_walk(const char *dir, int depth) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char p[MAX_PATH_LEN];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth == 0 && strcasecmp(e->d_name, "menu") == 0) continue;
+            if (depth < 3) random_walk(p, depth + 1);
+        } else if (random_is_game_file(e->d_name) && random_is_launchable(p, dir)) {
+            random_seen_count++;
+            if (rand() % random_seen_count == 0) {
+                strncpy(random_pick_path, p, sizeof(random_pick_path)-1);
+                random_pick_path[sizeof(random_pick_path)-1] = '\0';
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void random_launch(void) {
+    random_seen_count = 0;
+    random_pick_path[0] = '\0';
+    random_walk(ROMS_PATH, 0);
+    if (!random_pick_path[0]) { dbg("random: no launchable games found"); return; }
+    const char *path = random_pick_path;
+    char parent_dir[MAX_PATH_LEN];
+    strncpy(parent_dir, path, sizeof(parent_dir)-1);
+    parent_dir[sizeof(parent_dir)-1] = '\0';
+    char *slash = strrchr(parent_dir, '/');
+    if (slash) *slash = '\0';
+    const char *folder = get_console_folder(path);
+    const char *ov = core_override_lookup(path, parent_dir);
+    const char *core = ov ? ov : get_core_for_folder(folder);
+    if (!core) core = get_core_for_extension(path);
+    if (ov)
+        request_game_launch(ov, path);
+    else if (core) {
+        if (is_ps1_folder(folder) && access(PCSX4ALL_BIN, F_OK) == 0)
+            request_standalone_launch(PCSX4ALL_BIN, path);
+        else
+            request_game_launch(core, path);
+    } else {
+        dbg("random: no core mapping for pick");
+    }
+}
+
 static void handle_input(void) {
     input_update();
 
@@ -955,7 +1037,8 @@ static void handle_input(void) {
         selected_index < entry_count &&
         strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
         strcmp(entries[selected_index].name, RECENTS_ENTRY_NAME) != 0 &&
-        strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0) {
+        strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0 &&
+        strcmp(entries[selected_index].name, RANDOM_ENTRY_NAME) != 0) {
         const char *cur;
         if (entries[selected_index].is_dir) {
             snprintf(core_picker_key, sizeof(core_picker_key), "%s/%s",
@@ -1004,7 +1087,8 @@ static void handle_input(void) {
         } else if (!viewing_recents && !entries[selected_index].is_dir &&
                    strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
                    strcmp(entries[selected_index].name, RECENTS_ENTRY_NAME) != 0 &&
-                   strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0) {
+                   strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0 &&
+                   strcmp(entries[selected_index].name, RANDOM_ENTRY_NAME) != 0) {
             /* Toggle favourite for current ROM */
             const char *folder = get_console_folder(current_path);
             const char *core   = get_core_for_folder(folder);
@@ -1094,6 +1178,8 @@ static void handle_input(void) {
                 settings_menu_active = true;
                 settings_menu_idx = 0;
                 settings_filter_idx_on_enter = settings_filter_idx;
+            } else if (strcmp(entries[selected_index].name, RANDOM_ENTRY_NAME) == 0) {
+                random_launch();
             } else {
                 const char *folder = get_console_folder(current_path);
                 char rom_path[MAX_PATH_LEN];
@@ -1196,6 +1282,7 @@ void retro_set_input_state(retro_input_state_t cb)              { input_state_cb
 
 void retro_init(void) {
     dbg("retro_init start");
+    srand((unsigned)(time(NULL) ^ getpid()));
     /* Runtime panel geometry from picoarch (device-detected). Must run before
      * font_init / any layout use. Falls back to render.c defaults if env unset. */
     {
@@ -1468,7 +1555,8 @@ void retro_run(void) {
                    !entries[selected_index].is_dir &&
                    strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
                    strcmp(entries[selected_index].name, RECENTS_ENTRY_NAME) != 0 &&
-                   strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0) {
+                   strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0 &&
+                   strcmp(entries[selected_index].name, RANDOM_ENTRY_NAME) != 0) {
             const char *folder = get_console_folder(current_path);
             const char *core   = get_core_for_folder(folder);
             if (!core) core = get_core_for_extension(entries[selected_index].name);
@@ -1488,7 +1576,8 @@ void retro_run(void) {
                            selected_index < entry_count &&
                            strcmp(entries[selected_index].name, SETTINGS_ENTRY_NAME) != 0 &&
                            strcmp(entries[selected_index].name, RECENTS_ENTRY_NAME) != 0 &&
-                           strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0);
+                           strcmp(entries[selected_index].name, FAVOURITES_ENTRY_NAME) != 0 &&
+                           strcmp(entries[selected_index].name, RANDOM_ENTRY_NAME) != 0);
         /* X opens search in the normal browser (systems root + any game folder). */
         int show_search = (!viewing_recents && !viewing_favourites && !viewing_search);
         render_legend(framebuffer, legend_mode, show_select, show_search);
