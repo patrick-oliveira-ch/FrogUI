@@ -1,0 +1,44 @@
+name: Build SF3000 (MIPS)
+
+on:
+  push:
+    branches: [sf3000, sf3000-ci, 'feature/**']
+  pull_request:
+    branches: [sf3000]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download SF3000 toolchain
+        run: |
+          mkdir -p ~/sf3000-work/sf3000toolchain
+          curl -sL -o /tmp/tc.tar.gz \
+            https://github.com/game-de-it/sf3000/releases/download/sf3000_toolchain_v0.1/mipsel-buildroot-linux-gnu_sdk-buildroot.tar.gz
+          tar -xzf /tmp/tc.tar.gz -C ~/sf3000-work/sf3000toolchain
+          rm /tmp/tc.tar.gz
+          # le Makefile attend .../sf3000toolchain/mipsel-buildroot-linux-gnu_sdk-buildroot/
+          ls ~/sf3000-work/sf3000toolchain/
+          SDK=~/sf3000-work/sf3000toolchain/mipsel-buildroot-linux-gnu_sdk-buildroot
+          if [ ! -d "$SDK" ]; then
+            INNER=$(find ~/sf3000-work/sf3000toolchain -maxdepth 3 -type d -name ext-toolchain | head -1)
+            mv "$(dirname "$(dirname "$INNER")")" "$SDK"
+          fi
+          # SDK Buildroot : reloger les chemins internes vers l'emplacement actuel
+          if [ -f "$SDK/relocate-sdk.sh" ]; then "$SDK/relocate-sdk.sh"; fi
+          "$SDK/opt/ext-toolchain/bin/mips-mti-linux-gnu-gcc" --version | head -1
+
+      - name: Build frogui_libretro.so + standalone
+        run: make -f Makefile.sf3000
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frogui-sf3000-${{ github.sha }}
+          path: |
+            frogui_libretro.so
+            frogui
+          if-no-files-found: error
